@@ -1705,13 +1705,50 @@ inline static void ggml_vec_geglu_quick_bf16(const int n, ggml_bf16_t * y, const
     }
 }
 
-inline static void ggml_vec_sum_f32(const int n, float * s, const float * x) {
-#ifndef GGML_USE_ACCELERATE
+// AVX-512 double accumulation (4 x 8 lanes) instead of one scalar double chain; still a double sum
+inline static ggml_float ggml_vec_sum_f32_dbl(const int n, const float * x) {
+    int i = 0;
     ggml_float sum = 0.0;
-    for (int i = 0; i < n; ++i) {
+#if defined(__AVX512F__)
+    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd(), a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+    for (; i + 32 <= n; i += 32) {
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_loadu_ps(x + i)));
+        a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 8)));
+        a2 = _mm512_add_pd(a2, _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 16)));
+        a3 = _mm512_add_pd(a3, _mm512_cvtps_pd(_mm256_loadu_ps(x + i + 24)));
+    }
+    sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+#endif
+    for (; i < n; ++i) {
         sum += (ggml_float)x[i];
     }
-    *s = (float)sum;
+    return sum;
+}
+
+// sum of x[i]^2 (squares in float, as the scalar code), accumulated in double
+inline static ggml_float ggml_vec_sumsq_f32_dbl(const int n, const float * x) {
+    int i = 0;
+    ggml_float sum = 0.0;
+#if defined(__AVX512F__)
+    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd(), a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+    for (; i + 32 <= n; i += 32) {
+        const __m256 v0 = _mm256_loadu_ps(x + i), v1 = _mm256_loadu_ps(x + i + 8), v2 = _mm256_loadu_ps(x + i + 16), v3 = _mm256_loadu_ps(x + i + 24);
+        a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm256_mul_ps(v0, v0)));
+        a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_mul_ps(v1, v1)));
+        a2 = _mm512_add_pd(a2, _mm512_cvtps_pd(_mm256_mul_ps(v2, v2)));
+        a3 = _mm512_add_pd(a3, _mm512_cvtps_pd(_mm256_mul_ps(v3, v3)));
+    }
+    sum = _mm512_reduce_add_pd(_mm512_add_pd(_mm512_add_pd(a0, a1), _mm512_add_pd(a2, a3)));
+#endif
+    for (; i < n; ++i) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+    return sum;
+}
+
+inline static void ggml_vec_sum_f32(const int n, float * s, const float * x) {
+#ifndef GGML_USE_ACCELERATE
+    *s = (float)ggml_vec_sum_f32_dbl(n, x);
 #else
     vDSP_sve(x, 1, s, n);
 #endif
