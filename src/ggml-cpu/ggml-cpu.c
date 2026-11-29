@@ -1302,6 +1302,11 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // AMX-BF16 tiles for Q8_0/F16/BF16 weights in the plain buffer (GGML_MM_AMX=1)
+    if (ggml_compute_forward_mul_mat_amx(params, dst)) {
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         return;
@@ -2871,6 +2876,7 @@ struct ggml_cplan ggml_graph_plan(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
             struct ggml_threadpool * threadpool) {
+    ggml_mm_amx_mark_convs((struct ggml_cgraph *) cgraph);   // mm-amx-bf16.h conv fusion
 
     if (threadpool == NULL) {
         //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
@@ -2947,6 +2953,10 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        {
+                            const size_t w = ggml_mm_amx_wsize(node, n_tasks);   // mm-amx-bf16.h
+                            cur = MAX(cur, w);
+                        }
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {

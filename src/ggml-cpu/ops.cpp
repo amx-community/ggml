@@ -5,9 +5,14 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "fa-amx.h"
+#include "mm-amx-bf16.h"
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+
+#ifdef GGML_MM_AMX
+bool ggml_compute_forward_glu_skipped(const struct ggml_tensor * dst);
+#endif
 
 #include <algorithm>
 #include <cfloat>
@@ -7405,6 +7410,9 @@ static void ggml_compute_forward_im2col_f16(
 void ggml_compute_forward_im2col(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
+    if (ggml_compute_forward_im2col_skipped(params, dst)) {   // computed inside the AMX conv MUL_MAT
+        return;
+    }
     switch (dst->type) {
         case GGML_TYPE_F16:
             {
@@ -11191,6 +11199,11 @@ void ggml_compute_forward_unary(
 void ggml_compute_forward_glu(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+#ifdef GGML_MM_AMX
+    if (ggml_compute_forward_glu_skipped(dst)) {
+        return;   // computed by its MUL_MAT (fused SwiGLU)
+    }
+#endif
 
     const ggml_glu_op op = ggml_get_glu_op(dst);
 
@@ -13243,4 +13256,394 @@ void ggml_compute_forward_lightning_indexer(
             }
         }
     }
+}
+
+
+// MUL_MAT on AMX-BF16 tiles for weights in the plain CPU buffer, see mm-amx-bf16.h
+#ifdef GGML_MM_AMX
+static bool mm_amx_ok(const ggml_tensor * dst, int nth, mm_amx::geom * g) {
+    if (!mm_amx::enabled()) {
+        return false;
+    }
+    static const int mode = (int) mm_amx::env_i("GGML_MM_AMX", 1);   // 1 all, 2 only Q8_0, 3 only F16/BF16 weights
+    const ggml_tensor * s0 = dst->src[0];
+    const ggml_tensor * s1 = dst->src[1];
+    const bool q8 = s0->type == GGML_TYPE_Q8_0;
+    const bool fl = s0->type == GGML_TYPE_F16 || s0->type == GGML_TYPE_BF16;
+    if (!(q8 && mode != 3) && !(fl && mode != 2)) {
+        return false;
+    }
+    if (s1->type != GGML_TYPE_F32 && s1->type != GGML_TYPE_F16 && s1->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || s0->ne[2] != 1 || s0->ne[3] != 1 || s0->nb[0] != ggml_type_size(s0->type) ||
+        !ggml_is_contiguous(s1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    const int64_t K = s0->ne[0], N = s0->ne[1], M = s1->ne[1] * s1->ne[2] * s1->ne[3];
+    static const int64_t min_m = mm_amx::env_i("GGML_MM_AMX_MIN_M", 32);
+    if (K % 32 != 0 || N < 32 || M < min_m || dst->ne[0] != N) {
+        return false;
+    }
+    *g = mm_amx::make_geom(N, M, K, nth);
+    return true;
+}
+#endif
+
+#ifdef GGML_MM_AMX
+static const int32_t MM_AMX_CONV_MARK = 0x564E4F43;   // im2col op_params[15]: computed inside the MUL_MAT, skip
+
+// IM2COL feeding this MUL_MAT as a conv2d that mm_amx::conv_task can take (pattern only; the mark decides)
+static const ggml_tensor * mm_amx_conv_im2col(const ggml_tensor * dst, mm_amx::conv_geom * cg) {
+    static const bool on = mm_amx::env_i("GGML_CONV_AMX", 1) != 0;
+    if (!on || !mm_amx::enabled() || dst->op != GGML_OP_MUL_MAT) {
+        return nullptr;
+    }
+    const ggml_tensor * s0 = dst->src[0];
+    const ggml_tensor * s1 = dst->src[1];
+    const ggml_tensor * ic = s0->op == GGML_OP_RESHAPE ? s0->src[0] : s0;
+    if (ic == nullptr || ic->op != GGML_OP_IM2COL) {
+        return nullptr;
+    }
+    const int32_t * op = (const int32_t *) ic->op_params;
+    if (op[6] != 1 || op[0] != 1 || op[4] != 1) {   // 2D, s0 == 1, d0 == 1
+        return nullptr;
+    }
+    const ggml_tensor * a = ic->src[0];
+    const ggml_tensor * b = ic->src[1];
+    // the marked IM2COL stores b as bf16 into its own buffer (alive until this MUL_MAT, unlike b): it must fit
+    if (ggml_nbytes(ic) < (size_t) ggml_nelements(ic->src[1]) * 2) {
+        return nullptr;
+    }
+    if (b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) ||
+        !ggml_is_contiguous(s1) || (s1->type != GGML_TYPE_F16 && s1->type != GGML_TYPE_BF16 && s1->type != GGML_TYPE_F32)) {
+        return nullptr;
+    }
+    mm_amx::conv_geom c;
+    c.IW = b->ne[0]; c.IH = b->ne[1]; c.IC = b->ne[2]; c.N = b->ne[3];
+    c.KW = a->ne[0]; c.KH = a->ne[1];
+    c.OW = ic->ne[1]; c.OH = ic->ne[2];
+    c.K = ic->ne[0];
+    c.OC = s1->ne[1] * s1->ne[2] * s1->ne[3];
+    if (a->ne[2] != c.IC || c.K != c.IC * c.KH * c.KW || s1->ne[0] != c.K || ic->ne[3] != c.N ||
+        dst->ne[0] != c.N * c.OH * c.OW || dst->ne[1] * dst->ne[2] * dst->ne[3] != c.OC) {
+        return nullptr;
+    }
+    c.s1 = op[1]; c.p0 = op[2]; c.p1 = op[3]; c.d1 = op[5];
+    if (c.IC * c.IH * c.IW >= (int64_t) INT32_MAX || c.KH * c.d1 + c.p1 > 32767 || c.KW + c.p0 > 32767) {
+        return nullptr;
+    }
+    c.Kpad = mm_amx::up(c.K, 32);
+    c.OCpad = mm_amx::up(c.OC, 32);
+    c.lda = c.Kpad + 32;
+    c.nwb = (c.OW + 31) / 32;
+    if (cg) {
+        *cg = c;
+    }
+    return ic;
+}
+
+static bool mm_amx_conv_marked(const ggml_tensor * ic) {
+    return ((const int32_t *) ic->op_params)[15] == MM_AMX_CONV_MARK;
+}
+#endif
+
+// plan time: mark the IM2COL of every conv2d MUL_MAT taken by the AMX conv kernel; only when both nodes are in this
+// graph and the im2col buffer has no other reader, else clear the mark
+#ifdef GGML_MM_AMX
+// fused SwiGLU: MUL_MAT whose only reader is GLU(SWIGLU, single source, not swapped) writes
+// silu(gate) * up straight into the GLU's dst; the GLU node is skipped. MUL_MAT op_params[15] = mark, [12..13] = the
+// GLU tensor; GLU op_params[15] = skip mark. Writes happen after phase 1 (all activations packed), so the GLU's dst
+// may even reuse the activations' memory.
+static const int32_t MM_AMX_GLU_MARK = 0x554C4753;
+static const int32_t MM_AMX_GLU_SKIP = 0x504B5347;
+
+static ggml_tensor * mm_amx_glu_of(const ggml_tensor * mm) {
+    if (mm->op != GGML_OP_MUL_MAT || mm->op_params[15] != MM_AMX_GLU_MARK) {
+        return nullptr;
+    }
+    ggml_tensor * glu;
+    memcpy(&glu, &mm->op_params[12], sizeof(glu));
+    return glu;
+}
+
+static void mm_amx_mark_glu(struct ggml_cgraph * g) {
+    static const bool on = mm_amx::env_i("GGML_MM_AMX_GLU", 1) != 0;
+    for (int i = 0; i < g->n_nodes; ++i) {
+        ggml_tensor * n = g->nodes[i];
+        if ((n->op == GGML_OP_MUL_MAT && n->op_params[15] == MM_AMX_GLU_MARK) || (n->op == GGML_OP_GLU && n->op_params[15] == MM_AMX_GLU_SKIP)) {
+            n->op_params[15] = 0;
+        }
+    }
+    if (!on) {
+        return;
+    }
+    for (int i = 0; i < g->n_nodes; ++i) {
+        ggml_tensor * glu = g->nodes[i];
+        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] != nullptr ||
+            ggml_get_op_params_i32(glu, 1) != 0 || glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu)) {
+            continue;
+        }
+        ggml_tensor * mm = glu->src[0];
+        mm_amx::geom gg;
+        if (mm->op != GGML_OP_MUL_MAT || mm->op_params[15] != 0 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+            mm_amx_conv_im2col(mm, nullptr) != nullptr || !mm_amx_ok(mm, 1, &gg) || mm->ne[0] % 64 != 0 ||
+            glu->ne[0] * 2 != mm->ne[0] || ggml_nrows(glu) != ggml_nrows(mm)) {
+            continue;
+        }
+        bool in_graph = false;
+        int readers = 0;
+        for (int j = 0; j < g->n_nodes; ++j) {
+            const ggml_tensor * n = g->nodes[j];
+            if (n == mm) {
+                in_graph = true;
+            }
+            for (int q = 0; q < GGML_MAX_SRC; ++q) {
+                if (n->src[q] && (n->src[q] == mm || n->src[q]->view_src == mm) && n != glu) {
+                    readers++;
+                }
+            }
+        }
+        if (!in_graph || readers != 0) {
+            continue;
+        }
+        mm->op_params[15] = MM_AMX_GLU_MARK;
+        memcpy(&mm->op_params[12], &glu, sizeof(glu));
+        glu->op_params[15] = MM_AMX_GLU_SKIP;
+    }
+}
+
+bool ggml_compute_forward_glu_skipped(const struct ggml_tensor * dst) {
+    return dst->op == GGML_OP_GLU && dst->op_params[15] == MM_AMX_GLU_SKIP;
+}
+#endif
+
+void ggml_mm_amx_mark_convs(struct ggml_cgraph * g) {
+#ifdef GGML_MM_AMX
+    if (!mm_amx::enabled()) {
+        return;
+    }
+    mm_amx_mark_glu(g);
+    for (int i = 0; i < g->n_nodes; ++i) {
+        ggml_tensor * mm = g->nodes[i];
+        ggml_tensor * ic = (ggml_tensor *) mm_amx_conv_im2col(mm, nullptr);
+        if (ic == nullptr) {
+            continue;
+        }
+        const ggml_tensor * s0 = mm->src[0];
+        bool in_graph = false;
+        int readers = 0;
+        for (int j = 0; j < g->n_nodes; ++j) {
+            const ggml_tensor * n = g->nodes[j];
+            if (n == ic) {
+                in_graph = true;
+            }
+            for (int q = 0; q < GGML_MAX_SRC; ++q) {
+                const ggml_tensor * sq = n->src[q];
+                if (sq == nullptr) {
+                    continue;
+                }
+                if ((sq == ic && n != s0 && n != mm) || (sq == s0 && s0 != ic && n != mm) || (sq != s0 && sq->view_src == ic)) {
+                    readers++;
+                }
+            }
+        }
+        ((int32_t *) ic->op_params)[15] = in_graph && readers == 0 ? MM_AMX_CONV_MARK : 0;
+    }
+#else
+    GGML_UNUSED(g);
+#endif
+}
+
+// marked IM2COL: instead of the im2col matrix, its buffer gets the input b as bf16 (same layout); the AMX conv
+// MUL_MAT reads that, since the graph allocator may hand b's own memory to later nodes once IM2COL has run
+bool ggml_compute_forward_im2col_skipped(const struct ggml_compute_params * params, const struct ggml_tensor * dst) {
+#ifdef GGML_MM_AMX
+    if (dst->op != GGML_OP_IM2COL || !mm_amx_conv_marked(dst)) {
+        return false;
+    }
+    const ggml_tensor * b = dst->src[1];
+    const int64_t n = ggml_nelements(b);
+    const int64_t per = mm_amx::up((n + params->nth - 1) / params->nth, 16);
+    const int64_t i0 = std::min(n, per * params->ith), i1 = std::min(n, i0 + per);
+    mm_amx::to_bf16((const float *) b->data, (uint16_t *) dst->data, i0, i1);
+    return true;
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+#ifdef GGML_MM_AMX
+static void mm_amx_conv(const ggml_compute_params * params, ggml_tensor * dst, const ggml_tensor * ic, const mm_amx::conv_geom & c) {
+    const ggml_tensor * s1 = dst->src[1];
+    const int ith = params->ith, nth = params->nth;
+    GGML_ASSERT(params->wsize >= mm_amx::conv_wsize(c, nth));
+    char * base = (char *) (((uintptr_t) params->wdata + 63) & ~(uintptr_t) 63);
+    uint16_t * Ap = (uint16_t *) base;
+    mm_amx::ktab_e * kt = (mm_amx::ktab_e *) (base + mm_amx::up((int64_t) c.OCpad * c.lda * 2, 64));
+    char * mine = (char *) kt + mm_amx::up(c.Kpad * (int64_t) sizeof(mm_amx::ktab_e), 64) + (size_t) ith * (c.Kpad * 64 + 1024 + 128);
+    mine = (char *) (((uintptr_t) mine + 63) & ~(uintptr_t) 63);
+    uint16_t * Bt = (uint16_t *) mine;
+    float * tmp = (float *) (mine + c.Kpad * 64);
+
+    // phase 1: kernel rows -> bf16 (zero padded to Kpad, rows to OCpad); k -> (ic, kh, kw) table
+    {
+        float * frow = (float *) mine;   // Kpad floats fit in the Bt area
+        const ggml_to_float_t to_f = s1->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(s1->type)->to_float;
+        for (int64_t r = ith; r < c.OCpad; r += nth) {
+            uint16_t * arow = Ap + r * c.lda;
+            if (r < c.OC) {
+                const char * src = (const char *) s1->data + r * s1->nb[1];
+                if (to_f) {
+                    to_f(src, frow, c.K);
+                } else {
+                    memcpy(frow, src, c.K * sizeof(float));
+                }
+                for (int64_t k = c.K; k < c.Kpad; ++k) {
+                    frow[k] = 0.0f;
+                }
+                for (int64_t k = 0; k < c.Kpad; k += 32) {
+                    mm_amx::cvt32(frow + k, arow + k);
+                }
+            } else {
+                memset(arow, 0, c.Kpad * 2);
+            }
+        }
+        for (int64_t k = ith; k < c.Kpad; k += nth) {
+            if (k < c.K) {
+                const int64_t icn = k / (c.KH * c.KW), r = k % (c.KH * c.KW), kh = r / c.KW, kw = r % c.KW;
+                kt[k].off = (int32_t) (icn * c.IH * c.IW);
+                kt[k].dy = (int16_t) (kh * c.d1 - c.p1);
+                kt[k].dx = (int16_t) (kw - c.p0);
+            }
+        }
+    }
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+    ggml_barrier(params->threadpool);
+
+    mm_amx::load_cfg_all16();
+    const int64_t ntasks = c.N * c.OH * c.nwb;
+    const uint16_t * bd = (const uint16_t *) ic->data;   // b as bf16, written by the marked IM2COL
+    float * d = (float *) dst->data;
+    const size_t ds = dst->nb[1] / sizeof(float);
+    for (int64_t t = ith; t < ntasks; t = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t wb = t % c.nwb, rest = t / c.nwb, oh = rest % c.OH, n = rest / c.OH;
+        mm_amx::conv_pack_b(Bt, bd, c, kt, n, oh, wb * 32);
+        mm_amx::conv_task(c, Ap, Bt, tmp, d, ds, n, oh, wb * 32);
+    }
+    mm_amx::restore_ggml_cfg();
+}
+#endif
+
+size_t ggml_mm_amx_wsize(const struct ggml_tensor * dst, int nth) {
+#ifdef GGML_MM_AMX
+    {
+        mm_amx::conv_geom cg;
+        const ggml_tensor * ic = mm_amx_conv_im2col(dst, &cg);
+        if (ic && mm_amx_conv_marked(ic)) {
+            return mm_amx::conv_wsize(cg, nth);
+        }
+    }
+    mm_amx::geom g;
+    if (mm_amx_ok(dst, nth, &g)) {
+        return mm_amx::wsize(g, nth);
+    }
+#endif
+    GGML_UNUSED(dst);
+    GGML_UNUSED(nth);
+    return 0;
+}
+
+bool ggml_compute_forward_mul_mat_amx(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
+#ifdef GGML_MM_AMX
+    if (!params->use_ref) {
+        mm_amx::conv_geom cg;
+        const ggml_tensor * ic = mm_amx_conv_im2col(dst, &cg);
+        if (ic && mm_amx_conv_marked(ic)) {
+            mm_amx_conv(params, dst, ic, cg);
+            return true;
+        }
+    }
+    mm_amx::geom g;
+    if (params->use_ref || !mm_amx_ok(dst, params->nth, &g)) {
+        return false;
+    }
+    ggml_tensor * glu = mm_amx_glu_of(dst);
+    if (glu) {
+        g = mm_amx::make_geom(g.N / 2, g.M, g.K, params->nth);
+    }
+    const ggml_tensor * s0 = dst->src[0];
+    const ggml_tensor * s1 = dst->src[1];
+    const int ith = params->ith, nth = params->nth;
+    const int64_t K = g.K;
+    GGML_ASSERT(params->wsize >= mm_amx::wsize(g, nth));
+    char * base = (char *) (((uintptr_t) params->wdata + 63) & ~(uintptr_t) 63);
+    uint16_t * Bp = (uint16_t *) base;
+    char * mine = base + mm_amx::up((int64_t) mm_amx::packed_bytes(g), 64) + (size_t) ith * mm_amx::thread_bytes(g);
+    mine = (char *) (((uintptr_t) mine + 63) & ~(uintptr_t) 63);
+
+    // phase 1: activations -> bf16 VNNI tiles, 16 rows at a time (zero rows up to Mpad)
+    {
+        float * frow = (float *) mine;   // 16 rows as f32 when src1 is F16/BF16
+        const ggml_to_float_t to_f = s1->type == GGML_TYPE_F32 ? nullptr : ggml_get_type_traits(s1->type)->to_float;
+        const size_t rs = s1->nb[1];
+        for (int64_t grp = ith; grp < g.Mpad / 16; grp += nth) {
+            const int64_t r0 = grp * 16;
+            const int nr = (int) std::max<int64_t>(0, std::min<int64_t>(16, g.M - r0));
+            const float * f = (const float *) ((const char *) s1->data + r0 * rs);
+            size_t fs = rs / sizeof(float);
+            if (to_f) {
+                for (int i = 0; i < nr; ++i) {
+                    to_f((const char *) s1->data + (r0 + i) * rs, frow + i * K, K);
+                }
+                f = frow;
+                fs = K;
+            }
+            mm_amx::pack16(Bp, K, r0, f, fs, nr);
+        }
+    }
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+    ggml_barrier(params->threadpool);
+
+    // phase 2: tasks NB x MB, taken dynamically
+    mm_amx::load_cfg_all16();
+    uint16_t * A = (uint16_t *) mine;
+    float * C = (float *) (mine + (size_t) g.NB * g.lda * 2 * 2);
+    float * C2 = C + (size_t) g.NB * g.ldc;
+    const int64_t ntasks = g.ntn * g.ntm;
+    float * d = (float *) (glu ? glu->data : dst->data);
+    const size_t d_stride = (glu ? glu->nb[1] : dst->nb[1]) / sizeof(float);
+    auto silu_mul16 = [](__m512 a, __m512 b) { return _mm512_mul_ps(ggml_v_silu(a), b); };
+    auto silu_mul1 = [](float a, float b) { return (a / (1.0f + expf(-a))) * b; };
+    const char * w = (const char *) s0->data;
+    const size_t ws = s0->nb[1];
+    for (int64_t t = ith; t < ntasks; t = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t n0 = (t / g.ntm) * g.NB, m0 = (t % g.ntm) * g.MB;
+        if (glu) {
+            switch (s0->type) {
+                case GGML_TYPE_Q8_0: mm_amx::task_glu(g, mm_amx::dequant_q8_0, w, ws, Bp, d, d_stride, n0, m0, A, C, C2, silu_mul16, silu_mul1); break;
+                case GGML_TYPE_F16:  mm_amx::task_glu(g, mm_amx::dequant_f16,  w, ws, Bp, d, d_stride, n0, m0, A, C, C2, silu_mul16, silu_mul1); break;
+                default:             mm_amx::task_glu(g, mm_amx::dequant_bf16, w, ws, Bp, d, d_stride, n0, m0, A, C, C2, silu_mul16, silu_mul1); break;
+            }
+            continue;
+        }
+        switch (s0->type) {
+            case GGML_TYPE_Q8_0: mm_amx::task(g, mm_amx::dequant_q8_0, w, ws, Bp, d, d_stride, n0, m0, A, C); break;
+            case GGML_TYPE_F16:  mm_amx::task(g, mm_amx::dequant_f16,  w, ws, Bp, d, d_stride, n0, m0, A, C); break;
+            default:             mm_amx::task(g, mm_amx::dequant_bf16, w, ws, Bp, d, d_stride, n0, m0, A, C); break;
+        }
+    }
+    mm_amx::restore_ggml_cfg();
+    return true;
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+    return false;
+#endif
 }

@@ -90,6 +90,11 @@ void ggml_compute_forward_tri(const struct ggml_compute_params * params, struct 
 void ggml_compute_forward_fill(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_sleep(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_flash_attn_ext(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// AMX-BF16 MUL_MAT (mm-amx-bf16.h); 0 / false when not applicable
+size_t ggml_mm_amx_wsize(const struct ggml_tensor * dst, int nth);
+bool ggml_compute_forward_mul_mat_amx(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_mm_amx_mark_convs(struct ggml_cgraph * g);
+bool ggml_compute_forward_im2col_skipped(const struct ggml_compute_params * params, const struct ggml_tensor * dst);
 void ggml_compute_forward_flash_attn_back(
         const struct ggml_compute_params * params,
         const bool masked,
