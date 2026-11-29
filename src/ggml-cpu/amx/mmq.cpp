@@ -2474,7 +2474,20 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
     const int MB = div_up(M, BLOCK_M);
     const int NB = div_up(N, BLOCK_N);
 
-    parallel_for_ggml(params, n_batch * MB * NB, [&](int begin, int end) {
+    // Cache blocking. Upstream gives each thread a run of (mb, nb) items with nb fastest, so every thread
+    // streams the whole weight matrix once per 32 rows of A (DiT, M = 4096 tokens: B read 128 times per MUL_MAT).
+    // Work items are now super-blocks of SM x SN blocks (A rows x B columns), walked mb-outer / nb-inner, so a
+    // 32-row A block is reused across SN B panels and the SN panels (SN*32 columns x K) stay in L2 across SM row blocks.
+    static const int SM0 = 4;
+    static const int SN0 = 8;
+    // small problems (text tokens) keep one block per item, so every thread still gets work
+    const bool blocked = (int64_t) div_up(MB, SM0) * div_up(NB, SN0) >= 4 * (int64_t) params->nth;
+    const int SM = blocked ? SM0 : 1;
+    const int SN = blocked ? SN0 : 1;
+    const int SMB = div_up(MB, SM);
+    const int SNB = div_up(NB, SN);
+
+    parallel_for_ggml(params, n_batch * SMB * SNB, [&](int begin, int end) {
         // init tile config for each thread
         ggml_tile_config_init();
 
@@ -2483,11 +2496,13 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
             const int TILE_SIZE = get_tile_size<type>();
             const int row_size_A = KB * sizeof(vec_dot_type);
 
-            for (int i = begin; i < end; ++i) {
-                int batch_idx = i / (MB * NB);
-                int remaining = i % (MB * NB);
-                int mb = remaining / NB;
-                int nb = remaining % NB;
+            for (int si = begin; si < end; ++si) {
+              const int batch_idx = si / (SMB * SNB);
+              const int srem = si % (SMB * SNB);
+              const int smb = srem / SNB;
+              const int snb = srem % SNB;
+              for (int mb = smb * SM; mb < std::min(MB, (smb + 1) * SM); ++mb) {
+              for (int nb = snb * SN; nb < std::min(NB, (snb + 1) * SN); ++nb) {
 
                 int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
                 int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
@@ -2503,6 +2518,8 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                     wdata_batch + mb_start * row_size_A,
                     (const char *)src0->data + src0_offset + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE),
                     (float *) dst->data + dst_offset + mb_start * N + nb_start, ldc);
+              }
+              }
             }
         });
     });

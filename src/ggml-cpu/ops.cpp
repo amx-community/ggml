@@ -1,10 +1,12 @@
 #include "ops.h"
 
+
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
 #include "ggml-quants.h"
 #include "binary-ops.h"
 #include "simd-gemm.h"
+#include "rope-memo.h"
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
@@ -537,6 +539,62 @@ static void ggml_compute_forward_dup_from_q(
     }
 }
 
+// same-type copy of a permuted tensor whose contiguous source axis is not axis 0 (NHWC <-> NCHW,
+// pixel shuffle). ggml_compute_forward_dup_bytes walks the destination order and reads the source with a large
+// stride element by element; here 32x32 blocks of (axis 0, contiguous source axis k) are copied, so reads and
+// writes both stay in a few cache lines. GGML_CONT_BLOCKED=0 turns it off.
+template <typename T>
+static bool dup_blocked(const ggml_compute_params * params, ggml_tensor * dst) {
+    static const bool on = [] { const char * e = std::getenv("GGML_CONT_BLOCKED"); return e == nullptr || std::atoi(e) != 0; }();
+    const ggml_tensor * s = dst->src[0];
+    const size_t ts = sizeof(T);
+    if (!on || ggml_blck_size(s->type) != 1 || ggml_type_size(s->type) != ts || !ggml_is_contiguous(dst) ||
+        ggml_is_contiguous(s) || !ggml_are_same_shape(s, dst) || s->nb[0] == ts) {
+        return false;
+    }
+    int k = -1;
+    for (int d = 1; d < 4; ++d) {
+        if (s->nb[d] == ts && s->ne[d] > 1) {
+            k = d;
+            break;
+        }
+    }
+    if (k < 0) {
+        return false;
+    }
+    int oth[2], j = 0;
+    for (int d = 1; d < 4; ++d) {
+        if (d != k) {
+            oth[j++] = d;
+        }
+    }
+    constexpr int64_t B = 32;
+    const int64_t ne0 = s->ne[0], nek = s->ne[k], nea = s->ne[oth[0]], neb = s->ne[oth[1]];
+    const int64_t nkb = (nek + B - 1) / B;
+    const int64_t units = nea * neb * nkb;
+    const int64_t per = (units + params->nth - 1) / params->nth;
+    const int64_t u0 = per * params->ith, u1 = std::min(units, u0 + per);
+    const size_t s0 = s->nb[0], sa = s->nb[oth[0]], sb = s->nb[oth[1]];
+    const size_t d0 = dst->nb[0], dk = dst->nb[k], da = dst->nb[oth[0]], db = dst->nb[oth[1]];
+    for (int64_t u = u0; u < u1; ++u) {
+        const int64_t kb = u % nkb, rest = u / nkb, ia = rest % nea, ib = rest / nea;
+        const char * sp = (const char *) s->data + ia * sa + ib * sb;
+        char * dp = (char *) dst->data + ia * da + ib * db;
+        const int64_t k1 = std::min(nek, (kb + 1) * B);
+        for (int64_t i0b = 0; i0b < ne0; i0b += B) {
+            const int64_t i01 = std::min(ne0, i0b + B);
+            for (int64_t ik = kb * B; ik < k1; ++ik) {
+                const char * sr = sp + ik * ts;
+                char * dr = dp + ik * dk;
+                for (int64_t i0 = i0b; i0 < i01; ++i0) {
+                    *(T *) (dr + i0 * d0) = *(const T *) (sr + i0 * s0);
+                }
+            }
+        }
+    }
+    return true;
+}
+
 void ggml_compute_forward_dup(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -544,6 +602,12 @@ void ggml_compute_forward_dup(
     const ggml_tensor * src0 = dst->src[0];
 
     if (src0->type == dst->type) {
+        if (ggml_type_size(src0->type) == 4 && dup_blocked<uint32_t>(params, dst)) {
+            return;
+        }
+        if (ggml_type_size(src0->type) == 2 && dup_blocked<uint16_t>(params, dst)) {
+            return;
+        }
         ggml_compute_forward_dup_bytes(params, dst);
         return;
     }
@@ -4133,11 +4197,7 @@ static void ggml_compute_forward_rms_norm_f32(
             for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
                 const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
 
-                ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
-                }
+                const ggml_float sum = ggml_vec_sumsq_f32_dbl((int) ne00, x);   // vectorized double sum
 
                 const float mean  = sum/ne00;
                 const float scale = 1.0f/sqrtf(mean + eps);
@@ -6330,7 +6390,19 @@ static void ggml_compute_forward_rope_flt(
                 if (last_i2 != i2) {
                     if (!mrope_used) {
                         const int64_t p = pos[i2];
-                        ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        if (rope_memo::enabled()) {
+                            // memoized rows, see rope-memo.h
+                            rope_memo::key mk;
+                            memset(&mk, 0, sizeof(mk));
+                            mk.freq_scale = freq_scale; mk.ext_factor = ext_factor; mk.attn_factor = attn_factor;
+                            mk.sin_sign = sin_sign; mk.theta_scale = theta_scale; mk.corr0 = corr_dims[0]; mk.corr1 = corr_dims[1];
+                            mk.freq_factors = freq_factors; mk.ne0 = ne0;
+                            rope_memo::get(p, mk, cache, [&](float * out) {
+                                ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, out, sin_sign, theta_scale);
+                            });
+                        } else {
+                            ggml_rope_cache_init(p, freq_scale, freq_factors, corr_dims, ne0, ext_factor, attn_factor, cache, sin_sign, theta_scale);
+                        }
                     }
                     else {
                         const int64_t p_t = pos[i2];
@@ -6674,10 +6746,18 @@ static void ggml_compute_forward_im2col_f32(
     {
         float * const wdata = (float *) dst->data;
 
-        for (int64_t in = 0; in < N; in++) {
-            for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+        // threads split the output rows (pixels), not the channels — upstream had every thread write 9-value
+        // pieces of every row, so all threads fought over the same cache lines (VAE: im2col was 39 % of the decode)
+        const int64_t n_rows = N*OH*OW;
+        const int64_t per    = (n_rows + nth - 1)/nth;
+        const int64_t r_end  = MIN(n_rows, (ith + 1)*per);
+        for (int64_t r = ith*per; r < r_end; r++) {
+            const int64_t in  = r/(OH*OW);
+            const int64_t ioh = (r/OW)%OH;
+            const int64_t iow = r%OW;
+            {
+                {
+                    for (int64_t iic = 0; iic < IC; iic++) {
 
                         // micro kernel
                         float * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
@@ -6750,10 +6830,17 @@ static void ggml_compute_forward_im2col_f16(
     {
         ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
 
-        for (int64_t in = 0; in < N; in++) {
-            for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+        // threads split the output rows, see ggml_compute_forward_im2col_f32
+        const int64_t n_rows = N*OH*OW;
+        const int64_t per    = (n_rows + nth - 1)/nth;
+        const int64_t r_end  = MIN(n_rows, (ith + 1)*per);
+        for (int64_t r = ith*per; r < r_end; r++) {
+            const int64_t in  = r/(OH*OW);
+            const int64_t ioh = (r/OW)%OH;
+            const int64_t iow = r%OW;
+            {
+                {
+                    for (int64_t iic = 0; iic < IC; iic++) {
 
                         // micro kernel
                         ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]

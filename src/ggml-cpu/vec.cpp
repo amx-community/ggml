@@ -631,11 +631,17 @@ ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const floa
 // TODO: optimize to process the remaining elements in groups using the smaller vector sizes from AVX2 and SSE
 // ref: https://github.com/ggml-org/llama.cpp/pull/15953#pullrequestreview-3310928344
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
-    for (; i + 15 < n; i += 16) {
-        __m512 val = _mm512_sub_ps(_mm512_loadu_ps(x + i),
-                                   _mm512_set1_ps(mean));
-        _mm512_storeu_ps(y + i, val);
-        sum += (ggml_float)_mm512_reduce_add_ps(_mm512_mul_ps(val, val));
+    {   // squares accumulated in double lanes (no horizontal reduce per 16 elements)
+        __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+        const __m512 vm = _mm512_set1_ps(mean);
+        for (; i + 15 < n; i += 16) {
+            const __m512 val = _mm512_sub_ps(_mm512_loadu_ps(x + i), vm);
+            _mm512_storeu_ps(y + i, val);
+            const __m512 sq = _mm512_mul_ps(val, val);
+            a0 = _mm512_add_pd(a0, _mm512_cvtps_pd(_mm512_castps512_ps256(sq)));
+            a1 = _mm512_add_pd(a1, _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(sq), 1))));
+        }
+        sum += _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
     }
 #elif defined(__AVX2__) && defined(__FMA__)
     for (; i + 7 < n; i += 8) {
