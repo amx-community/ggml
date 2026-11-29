@@ -3022,6 +3022,26 @@ struct ggml_cplan ggml_graph_plan(
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         cur += MAX(prefill, decode);
+
+                        // AMX-BF16 flash-attention scratch at the end of the work buffer, per thread
+                        // (same formula as fa_amx::thread_bytes in fa-amx.h)
+                        {
+                            const size_t nkv = (size_t) node->src[1]->ne[1];
+                            const size_t D   = (size_t) MAX(DK, DV);
+                            const size_t raw = 2*(64*DK + 64*64 + ((nkv + 63) & ~(size_t)63)*(DK + DV)) + 6*D + 6*64*256 + 64 + 4*64*(2*DK + 4*DV) + 8*4*64;
+                            cur += n_tasks*(((raw + 63) & ~(size_t)63) + 64);
+                            // K/V of all heads packed once per op, shared by the threads (fa_amx::shared_bytes)
+                            static int fa_amx_env = -1;
+                            if (fa_amx_env < 0) {
+                                const char * e = getenv("GGML_FA_AMX");
+                                fa_amx_env = e == NULL || atoi(e) != 0;   // same default as fa_amx::enabled()
+                            }
+                            if (fa_amx_env) {
+                                const size_t nkh = (size_t) (node->src[1]->ne[2]*node->src[1]->ne[3]);
+                                const size_t nvh = (size_t) (node->src[2]->ne[2]*node->src[2]->ne[3]);
+                                cur += (nkh*DK + nvh*DV)*((nkv + 63) & ~(size_t)63)*2 + 128 + 64;
+                            }
+                        }
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
