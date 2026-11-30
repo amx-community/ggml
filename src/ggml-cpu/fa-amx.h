@@ -13,6 +13,7 @@
 #if defined(__AMX_TILE__) && defined(__AMX_BF16__) && defined(__AVX512BF16__) && defined(__linux__)
 #define GGML_FA_AMX 1
 
+#include <cpuid.h>
 #include <immintrin.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -44,6 +45,12 @@ inline bool enabled() {
         if (e != nullptr && std::atoi(e) == 0) {
             return false;
         }
+        // decided at run time: the CPU must report AMX-TILE and AMX-BF16 (CPUID.(7,0):EDX bits 24, 22) ...
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(d & (1u << 24)) || !(d & (1u << 22))) {
+            return false;
+        }
+        // ... and the kernel must grant the tile data state; otherwise the plain path runs
         // ARCH_REQ_XCOMP_PERM for XFEATURE_XTILEDATA (also requested by the AMX buffer type; idempotent)
         return syscall(SYS_arch_prctl, 0x1023, 18) == 0;
     }();
